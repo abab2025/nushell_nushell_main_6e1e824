@@ -1,11 +1,11 @@
 use nu_protocol::{
+    IntoSpanned, RegId, Type, VarId,
     ast::{Block, Call, Expr, Expression},
     engine::StateWorkingSet,
     ir::Instruction,
-    IntoSpanned, RegId, Type, VarId,
 };
 
-use super::{compile_block, compile_expression, BlockBuilder, CompileError, RedirectModes};
+use super::{BlockBuilder, CompileError, RedirectModes, compile_block, compile_expression};
 
 /// Compile a call to `if` as a branch-if
 pub(crate) fn compile_if(
@@ -47,7 +47,7 @@ pub(crate) fn compile_if(
             working_set,
             builder,
             condition,
-            RedirectModes::capture_out(condition.span),
+            RedirectModes::value(condition.span),
             None,
             condition_reg,
         )?;
@@ -181,7 +181,7 @@ pub(crate) fn compile_match(
         working_set,
         builder,
         match_expr,
-        RedirectModes::capture_out(match_expr.span),
+        RedirectModes::value(match_expr.span),
         None,
         match_reg,
     )?;
@@ -197,13 +197,11 @@ pub(crate) fn compile_match(
     for (pattern, _) in match_block {
         let match_label = builder.label(None);
         match_labels.push(match_label);
-        builder.push(
-            Instruction::Match {
-                pattern: Box::new(pattern.pattern.clone()),
-                src: match_reg,
-                index: match_label.0,
-            }
-            .into_spanned(pattern.span),
+        builder.r#match(
+            pattern.pattern.clone(),
+            match_reg,
+            match_label,
+            pattern.span,
         )?;
         // Also add a label for the next match instruction or failure case
         next_labels.push(builder.label(Some(builder.here())));
@@ -233,7 +231,7 @@ pub(crate) fn compile_match(
                 working_set,
                 builder,
                 guard,
-                RedirectModes::capture_out(guard.span),
+                RedirectModes::value(guard.span),
                 None,
                 guard_reg,
             )?;
@@ -257,7 +255,7 @@ pub(crate) fn compile_match(
         builder.drop_reg(match_reg)?;
 
         // Execute match right hand side expression
-        if let Some(block_id) = expr.as_block() {
+        if let Expr::Block(block_id) = expr.expr {
             let block = working_set.get_block(block_id);
             compile_block(
                 working_set,
@@ -319,7 +317,7 @@ pub(crate) fn compile_let(
         working_set,
         builder,
         block,
-        RedirectModes::capture_out(call.head),
+        RedirectModes::value(call.head),
         Some(io_reg),
         io_reg,
     )?;
@@ -427,7 +425,7 @@ pub(crate) fn compile_try(
                     working_set,
                     builder,
                     catch_expr,
-                    RedirectModes::capture_out(catch_expr.span),
+                    RedirectModes::value(catch_expr.span),
                     None,
                     closure_reg,
                 )?;
@@ -451,6 +449,8 @@ pub(crate) fn compile_try(
         builder.push(Instruction::OnError { index: err_label.0 }.into_spanned(call.head))?
     };
 
+    builder.begin_try();
+
     builder.add_comment("try");
 
     // Compile the block
@@ -473,8 +473,10 @@ pub(crate) fn compile_try(
     if let Some(mode) = redirect_modes.err {
         builder.push(mode.map(|mode| Instruction::RedirectErr { mode }))?;
     }
-    builder.push(Instruction::WriteToOutDests { src: io_reg }.into_spanned(call.head))?;
+    builder.push(Instruction::DrainIfEnd { src: io_reg }.into_spanned(call.head))?;
     builder.push(Instruction::PopErrorHandler.into_spanned(call.head))?;
+
+    builder.end_try()?;
 
     // Jump over the failure case
     builder.jump(end_label, catch_span)?;
@@ -655,7 +657,7 @@ pub(crate) fn compile_while(
         working_set,
         builder,
         cond_arg,
-        RedirectModes::capture_out(call.head),
+        RedirectModes::value(call.head),
         None,
         io_reg,
     )?;
@@ -664,6 +666,8 @@ pub(crate) fn compile_while(
     builder.add_comment("while");
     builder.jump(loop_.break_label, call.head)?;
     builder.add_comment("end while");
+
+    builder.load_empty(io_reg)?;
 
     builder.set_label(true_label, builder.here())?;
 
@@ -731,7 +735,7 @@ pub(crate) fn compile_for(
     let block = working_set.get_block(block_id);
 
     // Ensure io_reg is marked so we don't use it
-    builder.mark_register(io_reg)?;
+    builder.load_empty(io_reg)?;
 
     let stream_reg = builder.next_register()?;
 
@@ -739,7 +743,7 @@ pub(crate) fn compile_for(
         working_set,
         builder,
         in_expr,
-        RedirectModes::capture_out(in_expr.span),
+        RedirectModes::caller(in_expr.span),
         None,
         stream_reg,
     )?;
@@ -768,6 +772,8 @@ pub(crate) fn compile_for(
         }
         .into_spanned(var_decl_arg.span),
     )?;
+
+    builder.load_empty(io_reg)?;
 
     // Do the body of the block
     compile_block(
@@ -806,20 +812,18 @@ pub(crate) fn compile_break(
     _redirect_modes: RedirectModes,
     io_reg: RegId,
 ) -> Result<(), CompileError> {
-    if builder.is_in_loop() {
-        builder.load_empty(io_reg)?;
-        builder.push_break(call.head)?;
-        builder.add_comment("break");
-    } else {
-        // Fall back to calling the command if we can't find the loop target statically
-        builder.push(
-            Instruction::Call {
-                decl_id: call.decl_id,
-                src_dst: io_reg,
-            }
-            .into_spanned(call.head),
-        )?;
+    if !builder.is_in_loop() {
+        return Err(CompileError::NotInALoop {
+            msg: "'break' can only be used inside a loop".to_string(),
+            span: Some(call.head),
+        });
     }
+    builder.load_empty(io_reg)?;
+    for _ in 0..builder.context_stack.try_block_depth_from_loop() {
+        builder.push(Instruction::PopErrorHandler.into_spanned(call.head))?;
+    }
+    builder.push_break(call.head)?;
+    builder.add_comment("break");
     Ok(())
 }
 
@@ -831,20 +835,18 @@ pub(crate) fn compile_continue(
     _redirect_modes: RedirectModes,
     io_reg: RegId,
 ) -> Result<(), CompileError> {
-    if builder.is_in_loop() {
-        builder.load_empty(io_reg)?;
-        builder.push_continue(call.head)?;
-        builder.add_comment("continue");
-    } else {
-        // Fall back to calling the command if we can't find the loop target statically
-        builder.push(
-            Instruction::Call {
-                decl_id: call.decl_id,
-                src_dst: io_reg,
-            }
-            .into_spanned(call.head),
-        )?;
+    if !builder.is_in_loop() {
+        return Err(CompileError::NotInALoop {
+            msg: "'continue' can only be used inside a loop".to_string(),
+            span: Some(call.head),
+        });
     }
+    builder.load_empty(io_reg)?;
+    for _ in 0..builder.context_stack.try_block_depth_from_loop() {
+        builder.push(Instruction::PopErrorHandler.into_spanned(call.head))?;
+    }
+    builder.push_continue(call.head)?;
+    builder.add_comment("continue");
     Ok(())
 }
 
@@ -867,7 +869,7 @@ pub(crate) fn compile_return(
             working_set,
             builder,
             arg_expr,
-            RedirectModes::capture_out(arg_expr.span),
+            RedirectModes::value(arg_expr.span),
             None,
             io_reg,
         )?;
